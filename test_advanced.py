@@ -31,8 +31,10 @@ except LookupError:
 # Initialize SentenceTransformer model (this will be reused)
 try:
     sentence_model = SentenceTransformer('all-MiniLM-L6-v2')
+    print("Successfully loaded SentenceTransformer model")
 except Exception as e:
     print(f"Warning: Could not load SentenceTransformer model: {e}")
+    print("This may be due to network connectivity issues. The script will continue but some features may not work properly.")
     sentence_model = None
 
 class advancedMemAgent:

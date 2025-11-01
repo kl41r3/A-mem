@@ -15,6 +15,7 @@ import pickle
 from pathlib import Path
 from litellm import completion
 import time
+from dotenv import load_dotenv
 
 def simple_tokenize(text):
     return word_tokenize(text)
@@ -31,10 +32,16 @@ class OpenAIController(BaseLLMController):
             from openai import OpenAI
             self.model = model
             if api_key is None:
+                load_dotenv()
                 api_key = os.getenv('OPENAI_API_KEY')
+                base_url = os.getenv('BASE_URL')
             if api_key is None:
                 raise ValueError("OpenAI API key not found. Set OPENAI_API_KEY environment variable.")
-            self.client = OpenAI(api_key=api_key)
+            self.client = client = OpenAI(
+                api_key=api_key,
+                base_url=base_url
+            )
+
         except ImportError:
             raise ImportError("OpenAI package not found. Install it with: pip install openai")
     
@@ -244,7 +251,12 @@ class HybridRetriever:
             model_name: Name of the SentenceTransformer model to use
             alpha: Weight for combining BM25 and semantic scores (0 = only BM25, 1 = only semantic)
         """
-        self.model = SentenceTransformer(model_name)
+        try:
+            self.model = SentenceTransformer(model_name)
+        except Exception as e:
+            print(f"Warning: Could not load SentenceTransformer model '{model_name}': {e}")
+            print("This may be due to network connectivity issues. Using a fallback approach.")
+            self.model = None
         self.alpha = alpha
         self.bm25 = None
         self.corpus = []
@@ -394,7 +406,12 @@ class SimpleEmbeddingRetriever:
         Args:
             model_name: Name of the SentenceTransformer model to use
         """
-        self.model = SentenceTransformer(model_name)
+        try:
+            self.model = SentenceTransformer(model_name)
+        except Exception as e:
+            print(f"Warning: Could not load SentenceTransformer model '{model_name}': {e}")
+            print("This may be due to network connectivity issues. Using a fallback approach.")
+            self.model = None
         self.corpus = []
         self.embeddings = None
         self.document_ids = {}  # Map document content to its index
@@ -431,6 +448,24 @@ class SimpleEmbeddingRetriever:
         """
         if not self.corpus:
             return []
+        
+        # Check if model is available
+        if self.model is None:
+            print("Warning: SentenceTransformer model is not available. Using simple text matching as fallback.")
+            # Simple fallback: return documents that contain query words
+            query_words = set(query.lower().split())
+            scores = []
+            for i, doc in enumerate(self.corpus):
+                doc_words = set(doc.lower().split())
+                # Calculate simple word overlap score
+                overlap = len(query_words.intersection(doc_words))
+                if overlap > 0:
+                    scores.append((i, overlap))
+            
+            # Sort by overlap score and return top k
+            scores.sort(key=lambda x: x[1], reverse=True)
+            return [idx for idx, _ in scores[:k]]
+        
         # print("corpus", len(self.corpus), self.corpus)
         # Encode query
         query_embedding = self.model.encode([query])[0]
@@ -586,61 +621,74 @@ class AgenticMemorySystem:
         neighbor_memory, indices = self.find_related_memories(note.content, k=5)
         prompt_memory = self.evolution_system_prompt.format(context=note.context, content=note.content, keywords=note.keywords, nearest_neighbors_memories=neighbor_memory,neighbor_number=len(indices))
         print("prompt_memory", prompt_memory)
-        response = self.llm_controller.llm.get_completion(
-            prompt_memory,response_format={"type": "json_schema", "json_schema": {
-                        "name": "response",
-                        "schema": {
-                            "type": "object",
-                            "properties": {
-                                "should_evolve": {
-                                    "type": "boolean",
-                                },
-                                "actions": {
-                                    "type": "array",
-                                    "items": {
-                                        "type": "string"
-                                    }
-                                },
-                                "suggested_connections": {
-                                    "type": "array",
-                                    "items": {
-                                        "type": "integer"
-                                    }
-                                },
-                                "new_context_neighborhood": {
-                                    "type": "array",
-                                    "items": {
-                                        "type": "string"
-                                    }
-                                },
-                                "tags_to_update": {
-                                    "type": "array",
-                                    "items": {
-                                        "type": "string"
-                                    }
-                                },
-                                "new_tags_neighborhood": {
-                                    "type": "array",
-                                    "items": {
-                                        "type": "array",
-                                        "items": {
-                                            "type": "string"
+        
+        # 重试机制：如果 JSON 解析失败，最多重试 5 次
+        max_retries = 5
+        retry_count = 0
+        response_json = None
+        
+        while retry_count < max_retries:
+            try:
+                response = self.llm_controller.llm.get_completion(
+                    prompt_memory,response_format={"type": "json_schema", "json_schema": {
+                                "name": "response",
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "should_evolve": {
+                                            "type": "boolean",
+                                        },
+                                        "actions": {
+                                            "type": "array",
+                                            "items": {
+                                                "type": "string"
+                                            }
+                                        },
+                                        "suggested_connections": {
+                                            "type": "array",
+                                            "items": {
+                                                "type": "integer"
+                                            }
+                                        },
+                                        "new_context_neighborhood": {
+                                            "type": "array",
+                                            "items": {
+                                                "type": "string"
+                                            }
+                                        },
+                                        "tags_to_update": {
+                                            "type": "array",
+                                            "items": {
+                                                "type": "string"
+                                            }
+                                        },
+                                        "new_tags_neighborhood": {
+                                            "type": "array",
+                                            "items": {
+                                                "type": "array",
+                                                "items": {
+                                                    "type": "string"
+                                                }
+                                            }
                                         }
-                                    }
-                                }
-                            },
-                            "required": ["should_evolve","actions","suggested_connections","tags_to_update","new_context_neighborhood","new_tags_neighborhood"],
-                            "additionalProperties": False
-                        },
-                        "strict": True
-                    }}
-        )
-        # try:
-        # print("response", response, type(response))
-        response_json = json.loads(response)
-        print("response_json", response_json, type(response_json))
-        # except:
-        #     response_json = response
+                                    },
+                                    "required": ["should_evolve","actions","suggested_connections","tags_to_update","new_context_neighborhood","new_tags_neighborhood"],
+                                    "additionalProperties": False
+                                },
+                                "strict": True
+                            }}
+                )
+                
+                # 尝试解析 JSON
+                response_json = json.loads(response)
+                print("response_json", response_json, type(response_json))
+                break  # 解析成功，退出循环
+                
+            except (json.JSONDecodeError, ValueError) as e:
+                retry_count += 1
+                print(f"JSON 解析失败 (尝试 {retry_count}/{max_retries}): {e}")
+                print(f"Response content: {response}")
+
         should_evolve = response_json["should_evolve"]
         if should_evolve:
             actions = response_json["actions"]
